@@ -1,0 +1,105 @@
+{
+  "name": "slang-flutter-vscode-extension",
+  "displayName": "Slang Flutter Helper",
+  "description": "Create slang translation keys from selected Flutter strings and replace them with generated accessors.",
+  "version": "0.0.2",
+  "publisher": "qinkuan",
+  "icon": "images/icon.png",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/Gordon2780/slang-flutter-vscode-extension.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Gordon2780/slang-flutter-vscode-extension/issues"
+  },
+  "homepage": "https://github.com/Gordon2780/slang-flutter-vscode-extension#readme",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "galleryBanner": {
+    "color": "#0F253F",
+    "theme": "dark"
+  },
+  "keywords": [
+    "flutter",
+    "slang",
+    "i18n",
+    "l10n",
+    "translation"
+  ],
+  "activationEvents": [
+    "onCommand:slangHelper.addTranslation"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "slangHelper.addTranslation",
+        "title": "添加多语言",
+        "category": "Slang"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "slangHelper.addTranslation",
+        "key": "ctrl+alt+4",
+        "mac": "cmd+4",
+        "when": "editorTextFocus && editorHasSelection"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "slangHelper.addTranslation",
+          "group": "navigation@50",
+          "when": "editorTextFocus && editorHasSelection"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Slang Flutter Helper",
+      "properties": {
+        "slangHelper.callPrefix": {
+          "type": "string",
+          "default": "Translations.of(context)",
+          "description": "Prefix used when replacing selected strings. Examples: Translations.of(context), context.t, t."
+        },
+        "slangHelper.translationFile": {
+          "type": "string",
+          "default": "",
+          "description": "Base translation JSON file relative to workspace root. Empty means auto-detect from slang.yaml, then fallback to assets/translations/en.json."
+        },
+        "slangHelper.accessorCase": {
+          "type": "string",
+          "enum": [
+            "key",
+            "camel"
+          ],
+          "default": "key",
+          "description": "How to generate the accessor after the prefix. Use key for snake_case slang projects, or camel for camelCase generated APIs."
+        },
+        "slangHelper.runSlangAfterAdd": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run `dart run slang` in the workspace after adding the translation."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.8",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.9.2",
+    "typescript": "^5.4.5"
+  }
+}
