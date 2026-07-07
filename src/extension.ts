@@ -1,13 +1,21 @@
+import * as childProcess from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
+import { promisify } from 'util';
 import * as vscode from 'vscode';
 
 type AccessorCase = 'key' | 'camel';
+const execFile = promisify(childProcess.execFile);
+const access = promisify(fs.access);
 
 interface SlangHelperConfig {
   callPrefix: string;
   translationFile: string;
+  generatedFile: string;
+  slangCommand: string;
   accessorCase: AccessorCase;
   runSlangAfterAdd: boolean;
+  autoImportGeneratedFile: boolean;
 }
 
 interface TranslationTarget {
@@ -19,6 +27,20 @@ interface SlangYamlConfig {
   baseLocale?: string;
   inputDirectory?: string;
   inputFilePattern?: string;
+  outputFile?: string;
+  outputDirectory?: string;
+  outputFileName?: string;
+}
+
+interface GeneratedImportTarget {
+  filePath: string;
+  importUri: string;
+}
+
+interface SlangCommand {
+  command: string;
+  args: string[];
+  label: string;
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -91,16 +113,25 @@ async function addTranslation(): Promise<void> {
     return;
   }
 
+  if (config.runSlangAfterAdd) {
+    const didRunSlang = await runSlang(workspaceFolder);
+    if (!didRunSlang) {
+      return;
+    }
+  }
+
   const replacement = buildAccessor(config.callPrefix, finalKey, selectedText, config.accessorCase);
   await editor.edit((editBuilder) => {
     editBuilder.replace(selection, replacement);
   });
 
-  if (config.runSlangAfterAdd) {
-    await runSlang(workspaceFolder);
+  let importedPath: string | undefined;
+  if (config.autoImportGeneratedFile) {
+    importedPath = await ensureGeneratedImport(editor, workspaceFolder, config);
   }
 
-  vscode.window.showInformationMessage(`已添加多语言: ${finalKey} -> ${target.displayPath}`);
+  const importMessage = importedPath ? `，已引入 ${importedPath}` : '';
+  vscode.window.showInformationMessage(`已添加多语言: ${finalKey} -> ${target.displayPath}${importMessage}`);
 }
 
 function getConfig(): SlangHelperConfig {
@@ -110,8 +141,11 @@ function getConfig(): SlangHelperConfig {
   return {
     callPrefix: config.get<string>('callPrefix', 'Translations.of(context)').trim() || 'Translations.of(context)',
     translationFile: config.get<string>('translationFile', '').trim(),
+    generatedFile: config.get<string>('generatedFile', '').trim(),
+    slangCommand: config.get<string>('slangCommand', '').trim(),
     accessorCase: accessorCase === 'camel' ? 'camel' : 'key',
-    runSlangAfterAdd: config.get<boolean>('runSlangAfterAdd', false),
+    runSlangAfterAdd: config.get<boolean>('runSlangAfterAdd', true),
+    autoImportGeneratedFile: config.get<boolean>('autoImportGeneratedFile', true),
   };
 }
 
@@ -173,6 +207,189 @@ function extractPlaceholders(value: string): string[] {
   return [...params];
 }
 
+async function ensureGeneratedImport(
+  editor: vscode.TextEditor,
+  workspaceFolder: vscode.WorkspaceFolder,
+  config: SlangHelperConfig,
+): Promise<string | undefined> {
+  if (editor.document.uri.scheme !== 'file' || path.extname(editor.document.uri.fsPath) !== '.dart') {
+    return undefined;
+  }
+
+  const target = await resolveGeneratedImportTarget(workspaceFolder, config);
+  if (!target) {
+    vscode.window.showWarningMessage('没有找到 slang 生成文件路径，请配置 slangHelper.generatedFile。');
+    return undefined;
+  }
+
+  const content = editor.document.getText();
+  if (content.includes(`import '${target.importUri}';`) || content.includes(`import "${target.importUri}";`)) {
+    return target.importUri;
+  }
+
+  const insertPosition = findImportInsertPosition(editor.document);
+  const importLine = `import '${target.importUri}';`;
+  const insertText = buildImportInsertText(editor.document, insertPosition, importLine);
+
+  const didEdit = await editor.edit((editBuilder) => {
+    editBuilder.insert(insertPosition, insertText);
+  });
+
+  return didEdit ? target.importUri : undefined;
+}
+
+function findImportInsertPosition(document: vscode.TextDocument): vscode.Position {
+  let libraryLine = -1;
+  let lastImportOrExportLine = -1;
+  let firstPartLine = -1;
+  let firstCodeLine = document.lineCount;
+
+  for (let lineIndex = 0; lineIndex < document.lineCount; lineIndex += 1) {
+    const text = document.lineAt(lineIndex).text.trim();
+    if (!text || text.startsWith('//')) {
+      continue;
+    }
+
+    if (/^library\s/.test(text)) {
+      libraryLine = lineIndex;
+      continue;
+    }
+
+    if (/^(import|export)\s/.test(text)) {
+      lastImportOrExportLine = lineIndex;
+      continue;
+    }
+
+    if (/^part\s/.test(text)) {
+      firstPartLine = lineIndex;
+      continue;
+    }
+
+    firstCodeLine = lineIndex;
+    break;
+  }
+
+  if (lastImportOrExportLine >= 0) {
+    const line = document.lineAt(lastImportOrExportLine);
+    return new vscode.Position(lastImportOrExportLine, line.text.length);
+  }
+
+  if (libraryLine >= 0) {
+    const line = document.lineAt(libraryLine);
+    return new vscode.Position(libraryLine, line.text.length);
+  }
+
+  if (firstPartLine >= 0) {
+    return new vscode.Position(firstPartLine, 0);
+  }
+
+  return new vscode.Position(firstCodeLine === document.lineCount ? 0 : firstCodeLine, 0);
+}
+
+function buildImportInsertText(
+  document: vscode.TextDocument,
+  insertPosition: vscode.Position,
+  importLine: string,
+): string {
+  const line = document.lineAt(insertPosition.line);
+  if (insertPosition.character === line.text.length && line.text.trim()) {
+    return `\n${importLine}`;
+  }
+
+  return insertPosition.line === 0
+    ? `${importLine}\n\n`
+    : `${importLine}\n`;
+}
+
+async function resolveGeneratedImportTarget(
+  workspaceFolder: vscode.WorkspaceFolder,
+  config: SlangHelperConfig,
+): Promise<GeneratedImportTarget | undefined> {
+  const packageName = await readPubspecPackageName(workspaceFolder.uri);
+  if (!packageName) {
+    return undefined;
+  }
+
+  if (config.generatedFile) {
+    const configuredTarget = buildGeneratedImportTarget(packageName, config.generatedFile);
+    if (configuredTarget) {
+      return configuredTarget;
+    }
+  }
+
+  const slangConfig = await readSlangYamlConfig(workspaceFolder.uri);
+  const candidates = uniqueStrings([
+    ...buildGeneratedPathCandidates(slangConfig),
+    'lib/generated/slang.g.dart',
+    'lib/generated/translations.g.dart',
+    'lib/i18n/strings.g.dart',
+    'lib/i18n/translations.g.dart',
+    'lib/l10n/translations.g.dart',
+  ]);
+
+  for (const candidate of candidates) {
+    const target = buildGeneratedImportTarget(packageName, candidate);
+    if (target && await fileExists(vscode.Uri.joinPath(workspaceFolder.uri, target.filePath))) {
+      return target;
+    }
+  }
+
+  const fallback = candidates
+    .map((candidate) => buildGeneratedImportTarget(packageName, candidate))
+    .find((target): target is GeneratedImportTarget => Boolean(target));
+
+  return fallback;
+}
+
+function buildGeneratedPathCandidates(config: SlangYamlConfig): string[] {
+  const candidates: string[] = [];
+
+  if (config.outputFile) {
+    candidates.push(...withLibVariants(config.outputFile));
+  }
+
+  if (config.outputDirectory && config.outputFileName) {
+    candidates.push(...withLibVariants(path.posix.join(config.outputDirectory, config.outputFileName)));
+  }
+
+  return candidates;
+}
+
+function withLibVariants(value: string): string[] {
+  const normalized = normalizeWorkspacePath(value);
+  if (!normalized) {
+    return [];
+  }
+
+  if (normalized.startsWith('lib/')) {
+    return [normalized];
+  }
+
+  return [normalized, `lib/${normalized}`];
+}
+
+function buildGeneratedImportTarget(packageName: string, filePath: string): GeneratedImportTarget | undefined {
+  const normalized = normalizeWorkspacePath(filePath);
+  if (!normalized?.startsWith('lib/')) {
+    return undefined;
+  }
+
+  return {
+    filePath: normalized,
+    importUri: `package:${packageName}/${normalized.slice('lib/'.length)}`,
+  };
+}
+
+async function readPubspecPackageName(workspaceUri: vscode.Uri): Promise<string | undefined> {
+  const uri = vscode.Uri.joinPath(workspaceUri, 'pubspec.yaml');
+  if (!(await fileExists(uri))) {
+    return undefined;
+  }
+
+  const content = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
+  return readSimpleYamlScalar(content, 'name');
+}
+
 async function resolveTranslationTarget(
   workspaceFolder: vscode.WorkspaceFolder,
   config: SlangHelperConfig,
@@ -224,6 +441,9 @@ async function readSlangYamlConfig(workspaceUri: vscode.Uri): Promise<SlangYamlC
     baseLocale: readSimpleYamlScalar(content, 'base_locale'),
     inputDirectory: readSimpleYamlScalar(content, 'input_directory'),
     inputFilePattern: readSimpleYamlScalar(content, 'input_file_pattern'),
+    outputFile: readSimpleYamlScalar(content, 'output_file'),
+    outputDirectory: readSimpleYamlScalar(content, 'output_directory'),
+    outputFileName: readSimpleYamlScalar(content, 'output_file_name'),
   };
 }
 
@@ -323,13 +543,147 @@ function createUniqueKey(existing: Record<string, unknown>, baseKey: string): st
   return key;
 }
 
-async function runSlang(workspaceFolder: vscode.WorkspaceFolder): Promise<void> {
-  const terminal = vscode.window.createTerminal({
-    name: 'Slang Helper',
-    cwd: workspaceFolder.uri.fsPath,
-  });
-  terminal.show(true);
-  terminal.sendText('dart run slang');
+async function runSlang(workspaceFolder: vscode.WorkspaceFolder): Promise<boolean> {
+  const config = getConfig();
+  const command = await resolveSlangCommand(workspaceFolder.uri, config);
+  if (!command) {
+    return false;
+  }
+
+  try {
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Slang Helper: 正在运行 ${command.label}`,
+        cancellable: false,
+      },
+      async () => {
+        await execFile(command.command, command.args, {
+          cwd: workspaceFolder.uri.fsPath,
+          maxBuffer: 1024 * 1024 * 8,
+        });
+      },
+    );
+    return true;
+  } catch (error) {
+    vscode.window.showErrorMessage(`运行 dart run slang 失败: ${formatProcessError(error)}`);
+    return false;
+  }
+}
+
+async function resolveSlangCommand(
+  workspaceUri: vscode.Uri,
+  config: SlangHelperConfig,
+): Promise<SlangCommand | undefined> {
+  if (config.slangCommand) {
+    const customCommand = parseCommandLine(config.slangCommand);
+    if (!customCommand) {
+      vscode.window.showErrorMessage('slangHelper.slangCommand 配置格式无效，请检查引号是否闭合。');
+      return undefined;
+    }
+
+    return customCommand;
+  }
+
+  if (await isFlutterProject(workspaceUri)) {
+    const fvmFlutterUri = vscode.Uri.joinPath(workspaceUri, '.fvm', 'flutter_sdk', 'bin', 'flutter');
+    if (await executableFileExists(fvmFlutterUri.fsPath)) {
+      return {
+        command: fvmFlutterUri.fsPath,
+        args: ['pub', 'run', 'slang'],
+        label: 'fvm flutter pub run slang',
+      };
+    }
+
+    return {
+      command: 'flutter',
+      args: ['pub', 'run', 'slang'],
+      label: 'flutter pub run slang',
+    };
+  }
+
+  return {
+    command: 'dart',
+    args: ['run', 'slang'],
+    label: 'dart run slang',
+  };
+}
+
+function parseCommandLine(value: string): SlangCommand | undefined {
+  const args: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | undefined;
+  let escaping = false;
+
+  for (const char of value.trim()) {
+    if (escaping) {
+      current += char;
+      escaping = false;
+      continue;
+    }
+
+    if (char === '\\') {
+      escaping = true;
+      continue;
+    }
+
+    if (quote) {
+      if (char === quote) {
+        quote = undefined;
+      } else {
+        current += char;
+      }
+      continue;
+    }
+
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+
+    if (/\s/.test(char)) {
+      if (current) {
+        args.push(current);
+        current = '';
+      }
+      continue;
+    }
+
+    current += char;
+  }
+
+  if (escaping) {
+    current += '\\';
+  }
+
+  if (quote) {
+    return undefined;
+  }
+
+  if (current) {
+    args.push(current);
+  }
+
+  const [command, ...commandArgs] = args;
+  if (!command) {
+    return undefined;
+  }
+
+  return {
+    command,
+    args: commandArgs,
+    label: value.trim(),
+  };
+}
+
+async function isFlutterProject(workspaceUri: vscode.Uri): Promise<boolean> {
+  const pubspecUri = vscode.Uri.joinPath(workspaceUri, 'pubspec.yaml');
+  if (!(await fileExists(pubspecUri))) {
+    return false;
+  }
+
+  const content = new TextDecoder().decode(await vscode.workspace.fs.readFile(pubspecUri));
+  return /^\s*flutter\s*:\s*$/m.test(content) && /^\s*sdk\s*:\s*flutter\s*$/m.test(content);
 }
 
 async function fileExists(uri: vscode.Uri): Promise<boolean> {
@@ -343,4 +697,40 @@ async function fileExists(uri: vscode.Uri): Promise<boolean> {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function executableFileExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeWorkspacePath(value: string): string | undefined {
+  const normalized = value
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '');
+
+  return normalized || undefined;
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.filter(Boolean))];
+}
+
+function formatProcessError(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const maybeProcessError = error as { stderr?: string; stdout?: string; message?: string };
+    return maybeProcessError.stderr?.trim()
+      || maybeProcessError.stdout?.trim()
+      || maybeProcessError.message
+      || String(error);
+  }
+
+  return String(error);
 }

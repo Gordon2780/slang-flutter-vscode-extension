@@ -2,7 +2,7 @@
   "name": "slang-flutter-vscode-extension",
   "displayName": "Slang Flutter Helper",
   "description": "Create slang translation keys from selected Flutter strings and replace them with generated accessors.",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "publisher": "qinkuan",
   "icon": "images/icon.png",
   "license": "MIT",
@@ -73,6 +73,21 @@
           "default": "",
           "description": "Base translation JSON file relative to workspace root. Empty means auto-detect from slang.yaml, then fallback to assets/translations/en.json."
         },
+        "slangHelper.generatedFile": {
+          "type": "string",
+          "default": "",
+          "description": "Generated slang Dart file relative to workspace root. Empty means auto-detect from slang.yaml, then fallback to common generated file paths."
+        },
+        "slangHelper.slangCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Custom command used to generate slang files. Empty means auto-detect between dart run slang, flutter pub run slang, and the project FVM Flutter SDK when available."
+        },
+        "slangHelper.autoImportGeneratedFile": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically import the generated slang Dart file into the current Dart file."
+        },
         "slangHelper.accessorCase": {
           "type": "string",
           "enum": [
@@ -84,7 +99,7 @@
         },
         "slangHelper.runSlangAfterAdd": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "description": "Run `dart run slang` in the workspace after adding the translation."
         }
       }

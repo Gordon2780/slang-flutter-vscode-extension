@@ -6,4 +6,5 @@ node_modules/**
 tsconfig.json
 *.vsix
 **/*.map
+images/.*
 images/*.svg
